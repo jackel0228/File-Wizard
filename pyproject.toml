@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "file-wizard"
+version = "0.1.0"
+description = "A Tkinter-based file management toolkit for duplicate finding and file organization."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+    {name = "File Wizard Contributors"}
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

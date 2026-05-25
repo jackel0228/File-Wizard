@@ -1,0 +1,5 @@
+# Development / test dependencies
+pytest
+
+# No runtime external dependencies required beyond standard library for this project.
+# If packaging for different platforms, note that tkinter must be available on target system.

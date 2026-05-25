@@ -1,0 +1,3 @@
+This is a test file for duplicate detection.
+It contains some sample content that will be duplicated.
+The duplicate finder should be able to identify identical files.

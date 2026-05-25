@@ -1,0 +1,2 @@
+This is another unique test file.
+It has different content, so it should not be detected as a duplicate.
