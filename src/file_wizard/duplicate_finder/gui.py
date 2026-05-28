@@ -3,7 +3,8 @@ from tkinter import filedialog, messagebox, scrolledtext
 from tkinter import ttk
 import threading
 import os
-from .core import scan_directory, find_duplicates
+import time
+from .core import scan_directory, find_duplicates, count_files
 from pathlib import Path
 
 class DuplicateFinderGUI:
@@ -28,7 +29,7 @@ class DuplicateFinderGUI:
         # Configure grid weights for resizability
         main_frame.columnconfigure(0, weight=1)
         main_frame.columnconfigure(1, weight=0)
-        main_frame.rowconfigure(6, weight=1)  # Give weight to results row
+        main_frame.rowconfigure(11, weight=1)  # Give weight to results row
         
         # Directory 1 section
         ttk.Label(main_frame, text="First Directory:", font=("Arial", 10, "bold")).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
@@ -62,7 +63,7 @@ class DuplicateFinderGUI:
         
         # Extension filter frame - for exclude extensions
         filter_frame = ttk.LabelFrame(main_frame, text="File Type Filters (optional)", padding="5")
-        filter_frame.grid(row=4, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        filter_frame.grid(row=5, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
         
         ttk.Label(filter_frame, text="Exclude: ").pack(side=tk.LEFT, padx=(0, 5))
         self.exclude_extension_var = tk.StringVar(value="")
@@ -70,35 +71,42 @@ class DuplicateFinderGUI:
         
         # Options frame
         options_frame = ttk.Frame(main_frame)
-        options_frame.grid(row=5, column=0, columnspan=2, sticky=(tk.W,), padx=5)
+        options_frame.grid(row=6, column=0, columnspan=2, sticky=(tk.W,), padx=5)
         
         self.skip_empty_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(options_frame, text="Skip empty files (0 KB)", variable=self.skip_empty_var).pack(side=tk.LEFT)
+        ttk.Checkbutton(options_frame, text="Skip empty files (0 KB)", variable=self.skip_empty_var).pack(side=tk.LEFT, padx=(0, 10))
+        
+        self.include_subfolders_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(options_frame, text="Include all subfolders", variable=self.include_subfolders_var).pack(side=tk.LEFT)
         
         # Progress bar
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(main_frame, variable=self.progress_var, maximum=100, mode='indeterminate')
-        self.progress_bar.grid(row=6, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(5, 0))
+        self.progress_bar.grid(row=7, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(5, 0))
         
         # Status label
         self.status_label = ttk.Label(main_frame, text="", foreground="blue", font=("Arial", 9))
-        self.status_label.grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
+        self.status_label.grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
+        
+        # Runtime estimate label
+        self.runtime_label = ttk.Label(main_frame, text="", foreground="darkgreen", font=("Arial", 9))
+        self.runtime_label.grid(row=9, column=0, columnspan=2, sticky=tk.W, pady=(2, 0))
         
         # Results section
-        ttk.Label(main_frame, text="Results (check boxes to select files for deletion):", font=("Arial", 10, "bold")).grid(row=8, column=0, columnspan=3, sticky=(tk.W, tk.N), pady=(10, 5))
+        ttk.Label(main_frame, text="Results (check boxes to select files for deletion):", font=("Arial", 10, "bold")).grid(row=10, column=0, columnspan=3, sticky=(tk.W, tk.N), pady=(10, 5))
         
         # Treeview for results with checkboxes
         self.tree = ttk.Treeview(main_frame, height=20)
-        self.tree.grid(row=9, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
+        self.tree.grid(row=11, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
         
         # Add scrollbar to treeview
         scrollbar = ttk.Scrollbar(main_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        scrollbar.grid(row=9, column=1, sticky=(tk.N, tk.S))
+        scrollbar.grid(row=11, column=1, sticky=(tk.N, tk.S))
         self.tree.configure(yscroll=scrollbar.set)
         
         # Configure scrollbar column weight
         main_frame.columnconfigure(1, weight=0)
-        main_frame.rowconfigure(9, weight=1)  # Make results row resizable
+        main_frame.rowconfigure(11, weight=1)  # Make results row resizable
         
         # Dictionary to track selected files
         self.selected_files = set()
@@ -108,8 +116,6 @@ class DuplicateFinderGUI:
         
         # Bind checkbox clicks
         self.tree.bind('<space>', self.toggle_checkbox)
-        
-        main_frame.rowconfigure(6, weight=1)
         
     def browse_dir1(self):
         directory = filedialog.askdirectory(title="Select First Directory")
@@ -171,15 +177,17 @@ class DuplicateFinderGUI:
             self.tree.delete(item)
         self.selected_files.clear()
         self.update_status("Scanning directories...")
+        self.runtime_label.config(text="Estimating runtime...")
         
         # Run scan in separate thread to avoid freezing UI
         skip_empty = self.skip_empty_var.get()
+        include_subfolders = self.include_subfolders_var.get()
         exclude_ext = self.exclude_extension_var.get().strip()
-        thread = threading.Thread(target=self._perform_scan, args=(dir1, dir2, skip_empty, exclude_ext))
+        thread = threading.Thread(target=self._perform_scan, args=(dir1, dir2, skip_empty, include_subfolders, exclude_ext))
         thread.daemon = True
         thread.start()
     
-    def _perform_scan(self, dir1, dir2, skip_empty=True, exclude_ext=""):
+    def _perform_scan(self, dir1, dir2, skip_empty=True, include_subfolders=True, exclude_ext=""):
         try:
             # Parse exclude extensions
             exclude_extensions = None
@@ -190,14 +198,44 @@ class DuplicateFinderGUI:
             
             self.update_status("Scanning first directory...")
             min_size = 1 if skip_empty else 0
-            index1 = scan_directory(dir1, min_file_size=min_size, exclude_extensions=exclude_extensions, stop_event=self.stop_event)
+            self.scan_start_time = time.time()
+            self.dir1_total = count_files(
+                dir1,
+                min_file_size=min_size,
+                exclude_extensions=exclude_extensions,
+                stop_event=self.stop_event,
+                include_subfolders=include_subfolders,
+            )
+            index1 = scan_directory(
+                dir1,
+                min_file_size=min_size,
+                exclude_extensions=exclude_extensions,
+                stop_event=self.stop_event,
+                progress_callback=lambda processed, total: self._on_scan_progress(processed, total, "First directory"),
+                include_subfolders=include_subfolders,
+            )
             
             if self.stop_event.is_set():
                 self.update_status("Scan cancelled by user.")
                 return
             
             self.update_status("Scanning second directory...")
-            index2 = scan_directory(dir2, min_file_size=min_size, exclude_extensions=exclude_extensions, stop_event=self.stop_event)
+            self.scan_start_time = time.time()
+            self.dir2_total = count_files(
+                dir2,
+                min_file_size=min_size,
+                exclude_extensions=exclude_extensions,
+                stop_event=self.stop_event,
+                include_subfolders=include_subfolders,
+            )
+            index2 = scan_directory(
+                dir2,
+                min_file_size=min_size,
+                exclude_extensions=exclude_extensions,
+                stop_event=self.stop_event,
+                progress_callback=lambda processed, total: self._on_scan_progress(processed, total, "Second directory"),
+                include_subfolders=include_subfolders,
+            )
             
             if self.stop_event.is_set():
                 self.update_status("Scan cancelled by user.")
@@ -264,7 +302,34 @@ class DuplicateFinderGUI:
         finally:
             self.progress_bar.stop()
             self.scan_button.config(state=tk.NORMAL)
+            self.runtime_label.config(text="")
     
+    def _on_scan_progress(self, processed, total, stage):
+        elapsed = time.time() - self.scan_start_time
+        if total and total > 0 and processed > 0:
+            average = elapsed / processed
+            remaining = average * max(total - processed, 0)
+            eta_text = self._format_duration(remaining)
+            self.root.after(0, lambda: self.runtime_label.config(
+                text=f"{stage}: {processed}/{total} files. Elapsed {self._format_duration(elapsed)}. ETA {eta_text}."
+            ))
+        else:
+            self.root.after(0, lambda: self.runtime_label.config(
+                text=f"{stage}: {processed} files processed. Elapsed {self._format_duration(elapsed)}."
+            ))
+
+    def _format_duration(self, seconds):
+        if seconds is None:
+            return "Unknown"
+        seconds = int(seconds)
+        minutes, sec = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours}h {minutes}m {sec}s"
+        if minutes:
+            return f"{minutes}m {sec}s"
+        return f"{sec}s"
+
     def toggle_checkbox(self, event):
         """Toggle checkbox state when space is pressed on a file item."""
         selection = self.tree.selection()

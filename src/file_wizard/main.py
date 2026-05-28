@@ -10,6 +10,7 @@ class UnifiedToolApp:
         self.root = root
         self.root.title("File Management Tools Suite")
         self.root.geometry("950x750")
+        self.root.minsize(900, 650)
         self.root.resizable(True, True)
         
         # Create notebook (tabbed interface)

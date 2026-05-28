@@ -27,6 +27,22 @@ python -m pip install -e .
 python -m file_wizard
 ```
 
+## Standalone desktop app
+
+1. Build the standalone executable:
+
+```powershell
+scripts\build-standalone.ps1
+```
+
+2. Create the Windows installer (requires Inno Setup):
+
+```powershell
+scripts\build-installer.ps1
+```
+
+The installer script expects the built executable at `dist\FileWizard.exe` and will compile `installer\FileWizardInstaller.iss` into an installer package.
+
 ## Tests
 
 ```powershell

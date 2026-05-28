@@ -14,7 +14,7 @@ authors = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pyinstaller"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

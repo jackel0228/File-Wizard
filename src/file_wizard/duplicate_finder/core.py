@@ -19,7 +19,7 @@ def calculate_file_hash(file_path, chunk_size=8192):
     except (IOError, OSError):
         return None
 
-def scan_directory(directory, min_file_size=1, exclude_extensions=None, stop_event=None):
+def scan_directory(directory, min_file_size=1, exclude_extensions=None, stop_event=None, progress_callback=None, include_subfolders=True):
     """Scan directory and create hash index.
     
     Args:
@@ -27,15 +27,28 @@ def scan_directory(directory, min_file_size=1, exclude_extensions=None, stop_eve
         min_file_size: Minimum file size in bytes to include (default 1 to exclude empty files)
         exclude_extensions: List of extensions to exclude (e.g., ['.bak', '.tmp'])
         stop_event: threading.Event to signal stopping the scan
+        progress_callback: Optional callback called as files are processed: callback(processed, total)
+        include_subfolders: Whether to scan subdirectories recursively (default True)
     """
+    if progress_callback:
+        total_files = count_files(
+            directory,
+            min_file_size=min_file_size,
+            exclude_extensions=exclude_extensions,
+            stop_event=stop_event,
+            include_subfolders=include_subfolders,
+        )
+    else:
+        total_files = None
     index = defaultdict(list)
+    processed = 0
     for root, dirs, files in os.walk(directory):
-        # Check if stop was requested
         if stop_event and stop_event.is_set():
             return index
+        if not include_subfolders:
+            dirs[:] = []
         
         for file in files:
-            # Check if stop was requested
             if stop_event and stop_event.is_set():
                 return index
             
@@ -57,7 +70,33 @@ def scan_directory(directory, min_file_size=1, exclude_extensions=None, stop_eve
             except (IOError, OSError):
                 # Skip files we can't access
                 continue
+            processed += 1
+            if progress_callback:
+                progress_callback(processed, total_files)
     return index
+
+def count_files(directory, min_file_size=1, exclude_extensions=None, stop_event=None, include_subfolders=True):
+    """Count eligible files before scanning so runtime can be estimated."""
+    total = 0
+    for root, dirs, files in os.walk(directory):
+        if stop_event and stop_event.is_set():
+            return total
+        if not include_subfolders:
+            dirs[:] = []
+        for file in files:
+            if stop_event and stop_event.is_set():
+                return total
+            _, ext = os.path.splitext(file)
+            if exclude_extensions and ext.lower() in [e.lower() for e in exclude_extensions]:
+                continue
+            file_path = os.path.join(root, file)
+            try:
+                if os.path.getsize(file_path) < min_file_size:
+                    continue
+            except (IOError, OSError):
+                continue
+            total += 1
+    return total
 
 def find_duplicates(index1, index2, dir1, dir2):
     """Compare two indices and find duplicates.
