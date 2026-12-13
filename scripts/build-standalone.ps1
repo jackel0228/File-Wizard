@@ -3,7 +3,8 @@ Param(
     [switch]$Clean
 )
 
-$projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The scripts live in scripts\, so the project root is one level up.
+$projectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
 
 try {
