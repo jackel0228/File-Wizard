@@ -1,11 +1,20 @@
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext
+from tkinter import filedialog, messagebox
 from tkinter import ttk
 import threading
 import os
 import time
-from .core import scan_directory, find_duplicates, count_files
-from pathlib import Path
+
+from ..common import UiDispatcher, format_size, parse_extensions
+from .core import (
+    find_duplicate_files,
+    move_to_recycle_bin,
+    select_all_but_newest,
+    unsafe_deletion_groups,
+)
+
+UNCHECKED = "\u2610"
+CHECKED = "\u2611"
 
 class DuplicateFinderGUI:
     def __init__(self, root):
@@ -55,7 +64,10 @@ class DuplicateFinderGUI:
         self.stop_button = ttk.Button(button_frame, text="Stop", command=self.stop_scan, state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=5)
         
-        self.delete_button = ttk.Button(button_frame, text="Delete Selected Files", command=self.delete_selected_files, state=tk.DISABLED)
+        self.keep_newest_button = ttk.Button(button_frame, text="Select All But Newest", command=self.select_all_but_newest, state=tk.DISABLED)
+        self.keep_newest_button.pack(side=tk.LEFT, padx=5)
+
+        self.delete_button = ttk.Button(button_frame, text="Move Selected to Recycle Bin", command=self.delete_selected_files, state=tk.DISABLED)
         self.delete_button.pack(side=tk.LEFT, padx=5)
         
         self.clear_button = ttk.Button(button_frame, text="Clear Results", command=self.clear_results)
@@ -108,14 +120,23 @@ class DuplicateFinderGUI:
         main_frame.columnconfigure(1, weight=0)
         main_frame.rowconfigure(11, weight=1)  # Make results row resizable
         
-        # Dictionary to track selected files
+        # Selected file paths, and lookups from tree rows to real paths/groups.
+        # The row text also shows the size, so it must never be parsed back
+        # into a path.
         self.selected_files = set()
+        self.item_paths = {}    # tree item id -> file path
+        self.item_groups = {}   # tree item id -> duplicate group id
+        self.groups = {}        # duplicate group id -> [file paths]
+
+        # Worker threads hand UI updates to the main thread through this.
+        self.ui = UiDispatcher(main_frame)
         
         # Stop event for canceling scans
         self.stop_event = threading.Event()
         
         # Bind checkbox clicks
         self.tree.bind('<space>', self.toggle_checkbox)
+        self.tree.bind('<Double-1>', self.toggle_checkbox)
         
     def browse_dir1(self):
         directory = filedialog.askdirectory(title="Select First Directory")
@@ -128,195 +149,176 @@ class DuplicateFinderGUI:
             self.dir2_var.set(directory)
     
     def update_status(self, message):
-        self.status_label.config(text=message)
-        self.root.update_idletasks()
-    
-    def clear_results(self):
+        """Set the status line. Safe to call from any thread."""
+        if threading.current_thread() is threading.main_thread():
+            self.status_label.config(text=message)
+        else:
+            self.ui.call(self.status_label.config, text=message)
+
+    def _reset_tree(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.selected_files.clear()
+        self.item_paths.clear()
+        self.item_groups.clear()
+        self.groups.clear()
+
+    def clear_results(self):
+        self._reset_tree()
         self.status_label.config(text="")
+        self.runtime_label.config(text="")
         self.scan_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
-        self.delete_button.config(state=tk.DISABLED)
-    
+        self._set_result_buttons(tk.DISABLED)
+
     def stop_scan(self):
         """Stop the ongoing scan."""
         self.stop_event.set()
         self.stop_button.config(state=tk.DISABLED)
         self.update_status("Stopping scan...")
-    
+
     def scan_for_duplicates(self):
         dir1 = self.dir1_var.get().strip()
         dir2 = self.dir2_var.get().strip()
-        
+
         if not dir1:
             messagebox.showerror("Error", "Please select the first directory.")
             return
-        
+
         if not os.path.isdir(dir1):
             messagebox.showerror("Error", f"Invalid first directory: {dir1}")
             return
-        
+
         if dir2 and not os.path.isdir(dir2):
             messagebox.showerror("Error", f"Invalid second directory: {dir2}")
             return
-        
+
         if not dir2:
             dir2 = dir1
             self.dir2_var.set(dir2)
-        
-        # Reset stop event
+
         self.stop_event.clear()
-        
-        # Disable scan button and start progress
+
         self.scan_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
+        self._set_result_buttons(tk.DISABLED)
+        self.progress_bar.config(mode='indeterminate')
         self.progress_bar.start()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        self.selected_files.clear()
-        self.update_status("Scanning directories...")
-        self.runtime_label.config(text="Estimating runtime...")
-        
-        # Run scan in separate thread to avoid freezing UI
-        skip_empty = self.skip_empty_var.get()
-        include_subfolders = self.include_subfolders_var.get()
-        exclude_ext = self.exclude_extension_var.get().strip()
-        thread = threading.Thread(target=self._perform_scan, args=(dir1, dir2, skip_empty, include_subfolders, exclude_ext))
-        thread.daemon = True
+        self._reset_tree()
+        self.update_status("Listing files...")
+        self.runtime_label.config(text="")
+
+        options = dict(
+            min_file_size=1 if self.skip_empty_var.get() else 0,
+            include_subfolders=self.include_subfolders_var.get(),
+            exclude_extensions=parse_extensions(self.exclude_extension_var.get()),
+        )
+        thread = threading.Thread(target=self._perform_scan, args=(dir1, dir2, options), daemon=True)
         thread.start()
-    
-    def _perform_scan(self, dir1, dir2, skip_empty=True, include_subfolders=True, exclude_ext=""):
+
+    def _perform_scan(self, dir1, dir2, options):
+        """Runs on a worker thread: no direct widget access here."""
+        self.scan_start_time = time.time()
         try:
-            # Parse exclude extensions
-            exclude_extensions = None
-            if exclude_ext:
-                exclude_extensions = [ext.strip() for ext in exclude_ext.split(',') if ext.strip()]
-                # Ensure extensions start with a dot
-                exclude_extensions = [ext if ext.startswith('.') else f".{ext}" for ext in exclude_extensions]
-            
-            self.update_status("Scanning first directory...")
-            min_size = 1 if skip_empty else 0
-            self.scan_start_time = time.time()
-            self.dir1_total = count_files(
+            duplicates = find_duplicate_files(
                 dir1,
-                min_file_size=min_size,
-                exclude_extensions=exclude_extensions,
-                stop_event=self.stop_event,
-                include_subfolders=include_subfolders,
-            )
-            index1 = scan_directory(
-                dir1,
-                min_file_size=min_size,
-                exclude_extensions=exclude_extensions,
-                stop_event=self.stop_event,
-                progress_callback=lambda processed, total: self._on_scan_progress(processed, total, "First directory"),
-                include_subfolders=include_subfolders,
-            )
-            
-            if self.stop_event.is_set():
-                self.update_status("Scan cancelled by user.")
-                return
-            
-            self.update_status("Scanning second directory...")
-            self.scan_start_time = time.time()
-            self.dir2_total = count_files(
                 dir2,
-                min_file_size=min_size,
-                exclude_extensions=exclude_extensions,
                 stop_event=self.stop_event,
-                include_subfolders=include_subfolders,
+                progress_callback=self._on_scan_progress,
+                **options,
             )
-            index2 = scan_directory(
-                dir2,
-                min_file_size=min_size,
-                exclude_extensions=exclude_extensions,
-                stop_event=self.stop_event,
-                progress_callback=lambda processed, total: self._on_scan_progress(processed, total, "Second directory"),
-                include_subfolders=include_subfolders,
-            )
-            
-            if self.stop_event.is_set():
-                self.update_status("Scan cancelled by user.")
-                return
-            
-            self.update_status("Comparing files...")
-            duplicates = find_duplicates(index1, index2, dir1, dir2)
-            
-            self.selected_files.clear()
-            
-            if duplicates:
-                for i, (file_hash, locations) in enumerate(duplicates.items(), 1):
-                    # Create parent node for each duplicate group
-                    parent = self.tree.insert("", "end", text=f"Duplicate {i} - Hash: {file_hash[:16]}...", open=True)
-                    
-                    if locations.get("is_same_dir"):
-                        # Same directory: show all duplicate files together
-                        for file_path in locations['files']:
-                            try:
-                                size = os.path.getsize(file_path)
-                                size_kb = size / 1024
-                                size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
-                                display_text = f"☐ {file_path} ({size_str})"
-                            except:
-                                display_text = f"☐ {file_path}"
-                            self.tree.insert(parent, "end", text=display_text, tags=("file",))
-                    else:
-                        # Different directories: show files by directory
-                        dir1_node = self.tree.insert(parent, "end", text=f"First Directory ({len(locations['scan1'])} file(s))", open=True)
-                        for file_path in locations['scan1']:
-                            try:
-                                size = os.path.getsize(file_path)
-                                size_kb = size / 1024
-                                size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
-                                display_text = f"☐ {file_path} ({size_str})"
-                            except:
-                                display_text = f"☐ {file_path}"
-                            self.tree.insert(dir1_node, "end", text=display_text, tags=("file",))
-                        
-                        # Add second directory files
-                        dir2_node = self.tree.insert(parent, "end", text=f"Second Directory ({len(locations['scan2'])} file(s))", open=True)
-                        for file_path in locations['scan2']:
-                            try:
-                                size = os.path.getsize(file_path)
-                                size_kb = size / 1024
-                                size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
-                                display_text = f"☐ {file_path} ({size_str})"
-                            except:
-                                display_text = f"☐ {file_path}"
-                            self.tree.insert(dir2_node, "end", text=display_text, tags=("file",))
-                
-                self.update_status(f"Scan complete! Found {len(duplicates)} duplicate file(s). Click files and press Space to select.")
-                self.delete_button.config(state=tk.NORMAL)
-            else:
-                self.tree.insert("", "end", text="No duplicates found.")
-                self.update_status("Scan complete! No duplicates found.")
-                self.delete_button.config(state=tk.DISABLED)
-        
         except Exception as e:
-            self.tree.insert("", "end", text=f"Error: {str(e)}")
-            self.update_status(f"Error: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred: {str(e)}")
-        
-        finally:
-            self.progress_bar.stop()
-            self.scan_button.config(state=tk.NORMAL)
-            self.runtime_label.config(text="")
-    
-    def _on_scan_progress(self, processed, total, stage):
-        elapsed = time.time() - self.scan_start_time
-        if total and total > 0 and processed > 0:
-            average = elapsed / processed
-            remaining = average * max(total - processed, 0)
-            eta_text = self._format_duration(remaining)
-            self.root.after(0, lambda: self.runtime_label.config(
-                text=f"{stage}: {processed}/{total} files. Elapsed {self._format_duration(elapsed)}. ETA {eta_text}."
-            ))
+            self.ui.call(self._scan_failed, e)
+            return
+        if self.stop_event.is_set():
+            self.ui.call(self._scan_finished, None)
         else:
-            self.root.after(0, lambda: self.runtime_label.config(
-                text=f"{stage}: {processed} files processed. Elapsed {self._format_duration(elapsed)}."
-            ))
+            self.ui.call(self._scan_finished, duplicates)
+
+    def _scan_failed(self, error):
+        self._finish_scan_controls()
+        self.tree.insert("", "end", text=f"Error: {error}")
+        self.status_label.config(text=f"Error: {error}")
+        messagebox.showerror("Error", f"An error occurred: {error}")
+
+    def _finish_scan_controls(self):
+        self.progress_bar.stop()
+        self.progress_bar.config(mode='indeterminate')
+        self.progress_var.set(0)
+        self.scan_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+        self.runtime_label.config(text="")
+
+    def _file_row_text(self, file_path, checked=False):
+        box = CHECKED if checked else UNCHECKED
+        try:
+            return f"{box} {file_path} ({format_size(os.path.getsize(file_path))})"
+        except OSError:
+            return f"{box} {file_path}"
+
+    def _add_file_row(self, parent, file_path, group_id):
+        item = self.tree.insert(parent, "end", text=self._file_row_text(file_path), tags=("file",))
+        self.item_paths[item] = file_path
+        self.item_groups[item] = group_id
+        self.groups[group_id].append(file_path)
+
+    def _scan_finished(self, duplicates):
+        """Main thread: show the results of a finished scan."""
+        self._finish_scan_controls()
+        elapsed = time.time() - self.scan_start_time
+        if duplicates is None:
+            self.status_label.config(text="Scan cancelled by user.")
+            return
+
+        if not duplicates:
+            self.tree.insert("", "end", text="No duplicates found.")
+            self.status_label.config(text=f"Scan complete in {self._format_duration(elapsed)}. No duplicates found.")
+            self._set_result_buttons(tk.DISABLED)
+            return
+
+        for i, (file_hash, locations) in enumerate(duplicates.items(), 1):
+            parent = self.tree.insert("", "end", text=f"Duplicate {i} - Hash: {file_hash[:16]}...", open=True)
+            self.groups[parent] = []
+            if locations.get("is_same_dir"):
+                for file_path in locations['files']:
+                    self._add_file_row(parent, file_path, parent)
+            else:
+                dir1_node = self.tree.insert(parent, "end", text=f"First Directory ({len(locations['scan1'])} file(s))", open=True)
+                for file_path in locations['scan1']:
+                    self._add_file_row(dir1_node, file_path, parent)
+                dir2_node = self.tree.insert(parent, "end", text=f"Second Directory ({len(locations['scan2'])} file(s))", open=True)
+                for file_path in locations['scan2']:
+                    if file_path in self.groups[parent]:
+                        continue  # same file inside both folders: list it once
+                    self._add_file_row(dir2_node, file_path, parent)
+
+        self.status_label.config(
+            text=f"Scan complete in {self._format_duration(elapsed)}! Found {len(duplicates)} duplicate group(s). "
+                 "Double-click a file (or select it and press Space) to mark it for deletion."
+        )
+        self._set_result_buttons(tk.NORMAL)
+
+    def _on_scan_progress(self, stage, processed, total):
+        """Called on the worker thread (throttled by the core)."""
+        elapsed = time.time() - self.scan_start_time
+        if total and processed > 0:
+            remaining = elapsed / processed * max(total - processed, 0)
+            text = (f"{stage}: {processed}/{total} possible duplicates checked. "
+                    f"Elapsed {self._format_duration(elapsed)}. ETA {self._format_duration(remaining)}.")
+            percent = processed * 100.0 / total
+        else:
+            text = f"{stage}: {total} possible duplicates to check. Elapsed {self._format_duration(elapsed)}."
+            percent = 0.0
+        self.ui.call(self._show_progress, text, percent)
+
+    def _show_progress(self, text, percent):
+        if self.scan_button.instate(["disabled"]):
+            if str(self.progress_bar.cget("mode")) != "determinate":
+                self.progress_bar.stop()
+                self.progress_bar.config(mode='determinate')
+            self.progress_var.set(percent)
+            self.runtime_label.config(text=text)
+            self.status_label.config(text="Comparing files...")
 
     def _format_duration(self, seconds):
         if seconds is None:
@@ -330,96 +332,129 @@ class DuplicateFinderGUI:
             return f"{minutes}m {sec}s"
         return f"{sec}s"
 
-    def toggle_checkbox(self, event):
-        """Toggle checkbox state when space is pressed on a file item."""
-        selection = self.tree.selection()
-        if not selection:
-            return
-        
-        item = selection[0]
-        current_text = self.tree.item(item, "text")
-        
-        # Only toggle if it's a file item (contains checkbox)
-        if current_text.startswith("☐") or current_text.startswith("☑"):
-            file_path = current_text[2:]  # Remove checkbox symbol
-            
+    def toggle_checkbox(self, event=None):
+        """Mark or unmark the selected file rows for deletion."""
+        for item in self.tree.selection():
+            file_path = self.item_paths.get(item)
+            if file_path is None:
+                continue
             if file_path in self.selected_files:
-                # Unselect
-                self.selected_files.remove(file_path)
-                new_text = f"☐ {file_path}"
+                self.selected_files.discard(file_path)
+                checked = False
             else:
-                # Select
                 self.selected_files.add(file_path)
-                new_text = f"☑ {file_path}"
-            
-            self.tree.item(item, text=new_text)
-    
+                checked = True
+            self.tree.item(item, text=self._file_row_text(file_path, checked))
+        return "break"
+
+    def _set_result_buttons(self, state):
+        self.delete_button.config(state=state)
+        self.keep_newest_button.config(state=state)
+
+    def select_all_but_newest(self):
+        """Check every file except the most recently modified copy in each group."""
+        to_delete = select_all_but_newest(self.groups)
+        self.selected_files = set(to_delete)
+        for item, file_path in self.item_paths.items():
+            self.tree.item(item, text=self._file_row_text(file_path, file_path in self.selected_files))
+        self.status_label.config(
+            text=f"Selected {len(to_delete)} older cop{'y' if len(to_delete) == 1 else 'ies'}; "
+                 "the newest file in each group is kept. Review, then click Move Selected to Recycle Bin."
+        )
+
     def delete_selected_files(self):
         """Delete selected files with confirmation."""
         if not self.selected_files:
-            messagebox.showwarning("No Selection", "Please select files to delete by clicking them and pressing Space.")
+            messagebox.showwarning("No Selection", "Please select files by double-clicking them (or pressing Space), or click Select All But Newest.")
             return
-        
-        # Show confirmation dialog
-        file_list = "\n".join(sorted(self.selected_files))
+
+        unsafe = unsafe_deletion_groups(self.groups, self.selected_files)
+        if unsafe:
+            names = "\n".join(self.tree.item(g, "text") for g in unsafe[:10])
+            messagebox.showerror(
+                "Keep at least one copy",
+                "Every copy is selected in these group(s), so you would lose the file entirely:\n\n"
+                f"{names}\n\nUnselect at least one file in each group.",
+            )
+            return
+
+        files = sorted(self.selected_files)
+        shown = "\n".join(files[:20])
+        if len(files) > 20:
+            shown += f"\n... and {len(files) - 20} more"
         confirm = messagebox.askyesno(
-            "Confirm Deletion",
-            f"Are you sure you want to delete these {len(self.selected_files)} file(s)?\n\n{file_list}\n\nThis action cannot be undone."
+            "Confirm Move to Recycle Bin",
+            f"Move these {len(files)} file(s) to the Recycle Bin?\n\n{shown}\n\n"
+            "You can restore them from the Recycle Bin if needed."
         )
-        
         if not confirm:
             return
-        
-        deleted_count = 0
-        failed_count = 0
+
+        self.scan_button.config(state=tk.DISABLED)
+        self._set_result_buttons(tk.DISABLED)
+        self.progress_bar.config(mode='determinate')
+        self.progress_var.set(0)
+        self.status_label.config(text=f"Moving {len(files)} file(s) to the Recycle Bin...")
+        threading.Thread(target=self._perform_delete, args=(files,), daemon=True).start()
+
+    def _perform_delete(self, files):
+        """Runs on a worker thread: no direct widget access here."""
+        deleted = set()
         failed_files = []
-        
-        for file_path in self.selected_files:
-            try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    deleted_count += 1
-                else:
-                    failed_count += 1
-                    failed_files.append(f"{file_path} (not found)")
-            except Exception as e:
-                failed_count += 1
-                failed_files.append(f"{file_path} ({str(e)})")
-        
-        # Clear selection and refresh display
+        for i, file_path in enumerate(files, 1):
+            if not os.path.exists(file_path):
+                failed_files.append(f"{file_path} (not found)")
+            else:
+                try:
+                    move_to_recycle_bin(file_path)
+                    deleted.add(file_path)
+                except Exception as e:  # never fall back to a permanent delete
+                    failed_files.append(f"{file_path} ({e})")
+            self.ui.call(self.progress_var.set, i * 100.0 / len(files))
+        self.ui.call(self._delete_finished, deleted, failed_files)
+
+    def _delete_finished(self, deleted, failed_files):
+        self.progress_var.set(0)
+        self.scan_button.config(state=tk.NORMAL)
+        self._set_result_buttons(tk.NORMAL)
         self.selected_files.clear()
-        self.refresh_tree_display()
-        
-        # Show result message
-        message = f"Deletion complete!\n\nSuccessfully deleted: {deleted_count} file(s)"
-        if failed_count > 0:
-            message += f"\nFailed to delete: {failed_count} file(s):\n"
-            message += "\n".join(failed_files)
-        
-        messagebox.showinfo("Deletion Complete", message)
-    
-    def refresh_tree_display(self):
-        """Refresh the tree display to remove unchecked boxes."""
-        for item in self.tree.get_children():
-            self.update_tree_item(item)
-    
-    def update_tree_item(self, item):
-        """Recursively update tree items to remove unselected files."""
-        text = self.tree.item(item, "text")
-        
-        # If it's a file item that's unselected and has ☐, update display
-        if text.startswith("☐"):
-            # Keep as is for visibility
-            pass
-        
-        # Recursively update children
-        for child in self.tree.get_children(item):
-            self.update_tree_item(child)
+        self.refresh_tree_display(deleted)
+        self.status_label.config(text=f"Moved {len(deleted)} file(s) to the Recycle Bin.")
+
+        message = f"Done!\n\nMoved to the Recycle Bin: {len(deleted)} file(s)"
+        if failed_files:
+            message += f"\nCould not move: {len(failed_files)} file(s):\n"
+            message += "\n".join(failed_files[:20])
+        messagebox.showinfo("Move to Recycle Bin Complete", message)
+
+    def refresh_tree_display(self, deleted=()):
+        """Remove deleted files from the tree and uncheck everything else."""
+        for item, file_path in list(self.item_paths.items()):
+            if file_path in deleted:
+                self.tree.delete(item)
+                group_id = self.item_groups.pop(item)
+                del self.item_paths[item]
+                if group_id in self.groups and file_path in self.groups[group_id]:
+                    self.groups[group_id].remove(file_path)
+            else:
+                self.tree.item(item, text=self._file_row_text(file_path))
+        # Drop groups that no longer contain a duplicate.
+        for group_id, paths in list(self.groups.items()):
+            if len(paths) < 2:
+                for item in [i for i, g in self.item_groups.items() if g == group_id]:
+                    self.item_groups.pop(item, None)
+                    self.item_paths.pop(item, None)
+                self.tree.delete(group_id)
+                del self.groups[group_id]
+        if not self.groups:
+            self._set_result_buttons(tk.DISABLED)
+
 
 def main():
     root = tk.Tk()
     app = DuplicateFinderGUI(root)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()

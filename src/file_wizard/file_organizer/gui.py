@@ -2,7 +2,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import threading
 import os
+
+from ..common import UiDispatcher, format_size, parse_extensions
 from .core import scan_directory_for_file_sets, organize_file_sets
+
+UNCHECKED = "\u2610"
+CHECKED = "\u2611"
 
 class FileOrganizerGUI:
     def __init__(self, root):
@@ -99,12 +104,17 @@ class FileOrganizerGUI:
         # Track selected file sets
         self.selected_sets = set()
         self.file_sets = {}
+        self.item_sets = {}  # tree item id of a set header -> set name
+
+        # Worker threads hand UI updates to the main thread through this.
+        self.ui = UiDispatcher(main_frame)
         
         # Stop event for canceling scans
         self.stop_event = threading.Event()
         
         # Bind checkbox clicks
         self.tree.bind('<space>', self.toggle_checkbox)
+        self.tree.bind('<Double-1>', self.toggle_checkbox)
     
     def browse_source_dir(self):
         directory = filedialog.askdirectory(title="Select Source Directory")
@@ -117,14 +127,18 @@ class FileOrganizerGUI:
             self.output_dir_var.set(directory)
     
     def update_status(self, message):
-        self.status_label.config(text=message)
-        self.root.update_idletasks()
+        """Set the status line. Safe to call from any thread."""
+        if threading.current_thread() is threading.main_thread():
+            self.status_label.config(text=message)
+        else:
+            self.ui.call(self.status_label.config, text=message)
     
     def clear_results(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.selected_sets.clear()
         self.file_sets.clear()
+        self.item_sets.clear()
         self.status_label.config(text="")
         self.scan_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
@@ -153,18 +167,9 @@ class FileOrganizerGUI:
         exclude_extensions = None
         
         if use_filter:
-            ext_str = self.extension_var.get().strip()
-            if ext_str:
-                # Parse extension string (e.g., ".ppf, .min, .nc, .sldprt")
-                target_extensions = [ext.strip() if ext.startswith('.') else f".{ext}" 
-                                   for ext in ext_str.split(',')]
-        
-        # Get exclusion filter settings
-        exclude_str = self.exclude_extension_var.get().strip()
-        if exclude_str:
-            # Parse exclusion extension string
-            exclude_extensions = [ext.strip() if ext.startswith('.') else f".{ext}" 
-                                for ext in exclude_str.split(',')]
+            # e.g. ".ppf, .min, .nc, .sldprt" -> [".ppf", ".min", ".nc", ".sldprt"]
+            target_extensions = parse_extensions(self.extension_var.get())
+        exclude_extensions = parse_extensions(self.exclude_extension_var.get())
         
         # Disable scan button and start progress
         self.stop_event.clear()
@@ -174,6 +179,9 @@ class FileOrganizerGUI:
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.selected_sets.clear()
+        self.item_sets.clear()
+        self.file_sets = {}
+        self.organize_button.config(state=tk.DISABLED)
         self.update_status("Scanning for file sets...")
         
         # Run scan in separate thread (recursive=True is always on)
@@ -182,166 +190,148 @@ class FileOrganizerGUI:
         thread.start()
     
     def _perform_scan(self, source_dir, target_extensions=None, exclude_extensions=None, stop_event=None):
+        """Runs on a worker thread: no direct widget access here."""
         try:
-            # Always use recursive=True for consistency with Duplicate Finder
-            self.file_sets = scan_directory_for_file_sets(source_dir, target_extensions, exclude_extensions, recursive=True, stop_event=stop_event)
-            
-            # Check if scan was stopped
-            if stop_event and stop_event.is_set():
-                self.update_status("Scan cancelled by user.")
-                self.progress_bar.stop()
-                self.scan_button.config(state=tk.NORMAL)
-                self.stop_button.config(state=tk.DISABLED)
-                return
-            
-            if self.file_sets:
-                for i, (base_name, file_paths) in enumerate(self.file_sets.items(), 1):
-                    # Check for stop event again
-                    if stop_event and stop_event.is_set():
-                        self.update_status("Scan cancelled by user.")
-                        self.progress_bar.stop()
-                        self.scan_button.config(state=tk.NORMAL)
-                        self.stop_button.config(state=tk.DISABLED)
-                        return
-                    
-                    # Create parent node
-                    parent = self.tree.insert("", "end", text=f"Set {i}: {base_name}", open=True)
-                    
-                    # Add files in this set
-                    for file_path in sorted(file_paths):
-                        try:
-                            size = os.path.getsize(file_path)
-                            size_kb = size / 1024
-                            size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
-                            file_name = os.path.basename(file_path)
-                            
-                            # Get directory and truncate if needed
-                            directory = os.path.dirname(file_path)
-                            # Truncate long paths to ~50 chars with ellipsis
-                            if len(directory) > 50:
-                                truncated_dir = "..." + directory[-47:]
-                            else:
-                                truncated_dir = directory
-                            
-                            display_text = f"☐ {file_name}\n    📁 {truncated_dir} ({size_str})"
-                        except:
-                            file_name = os.path.basename(file_path)
-                            display_text = f"☐ {file_name}"
-                        
-                        self.tree.insert(parent, "end", text=display_text, tags=("file",))
-                
-                self.update_status(f"Found {len(self.file_sets)} file set(s). Click set names and press Space to select.")
-                self.organize_button.config(state=tk.NORMAL)
-            else:
-                self.tree.insert("", "end", text="No matching file sets found.")
-                self.update_status("No file sets found.")
-                self.organize_button.config(state=tk.DISABLED)
-        
+            file_sets = scan_directory_for_file_sets(source_dir, target_extensions, exclude_extensions, recursive=True, stop_event=stop_event)
         except Exception as e:
-            self.tree.insert("", "end", text=f"Error: {str(e)}")
-            self.update_status(f"Error: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred: {str(e)}")
-        
-        finally:
-            self.progress_bar.stop()
-            self.scan_button.config(state=tk.NORMAL)
-            self.stop_button.config(state=tk.DISABLED)
-    
-    def toggle_checkbox(self, event):
-        """Toggle checkbox state when space is pressed."""
-        selection = self.tree.selection()
-        if not selection:
+            self.ui.call(self._scan_failed, e)
             return
-        
-        item = selection[0]
-        current_text = self.tree.item(item, "text")
-        
-        # Check if it's a set header (no checkbox symbol)
-        if not current_text.startswith("☐") and not current_text.startswith("☑"):
-            # This is a parent set node - extract the set name
-            if current_text.startswith("Set "):
-                # Parse the set name from "Set N: basename"
-                parts = current_text.split(": ", 1)
-                if len(parts) == 2:
-                    set_name = parts[1]
-                    
-                    if set_name in self.selected_sets:
-                        self.selected_sets.remove(set_name)
-                        new_text = current_text.replace("☑", "☐")
-                        if "☑" not in current_text:
-                            new_text = f"☐ {current_text}"
-                    else:
-                        self.selected_sets.add(set_name)
-                        new_text = f"☑ {current_text}"
-                    
-                    self.tree.item(item, text=new_text)
-    
+        if stop_event and stop_event.is_set():
+            self.ui.call(self._scan_finished, None)
+        else:
+            self.ui.call(self._scan_finished, file_sets)
+
+    def _finish_scan_controls(self):
+        self.progress_bar.stop()
+        self.scan_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+
+    def _scan_failed(self, error):
+        self._finish_scan_controls()
+        self.tree.insert("", "end", text=f"Error: {error}")
+        self.status_label.config(text=f"Error: {error}")
+        messagebox.showerror("Error", f"An error occurred: {error}")
+
+    def _set_row_text(self, index, set_name, checked):
+        box = CHECKED if checked else UNCHECKED
+        return f"{box} Set {index}: {set_name} ({len(self.file_sets[set_name])} files)"
+
+    def _scan_finished(self, file_sets):
+        """Main thread: show the results of a finished scan."""
+        self._finish_scan_controls()
+        if file_sets is None:
+            self.status_label.config(text="Scan cancelled by user.")
+            return
+
+        self.file_sets = file_sets
+        if not file_sets:
+            self.tree.insert("", "end", text="No matching file sets found.")
+            self.status_label.config(text="No file sets found.")
+            self.organize_button.config(state=tk.DISABLED)
+            return
+
+        for i, (set_name, file_paths) in enumerate(sorted(file_sets.items(), key=lambda kv: kv[0].lower()), 1):
+            parent = self.tree.insert("", "end", text=self._set_row_text(i, set_name, False), open=True)
+            self.item_sets[parent] = (i, set_name)
+            for file_path in file_paths:
+                file_name = os.path.basename(file_path)
+                directory = os.path.dirname(file_path)
+                truncated_dir = "..." + directory[-47:] if len(directory) > 50 else directory
+                try:
+                    size_str = format_size(os.path.getsize(file_path))
+                    display_text = f"{file_name}    \U0001F4C1 {truncated_dir} ({size_str})"
+                except OSError:
+                    display_text = f"{file_name}    \U0001F4C1 {truncated_dir}"
+                self.tree.insert(parent, "end", text=display_text, tags=("file",))
+
+        self.status_label.config(
+            text=f"Found {len(file_sets)} file set(s). Double-click a set name (or select it and press Space) to select it."
+        )
+        self.organize_button.config(state=tk.NORMAL)
+
+    def toggle_checkbox(self, event=None):
+        """Select or unselect the highlighted set(s). Clicking a file row toggles its set."""
+        for item in self.tree.selection():
+            header = item if item in self.item_sets else self.tree.parent(item)
+            if header not in self.item_sets:
+                continue
+            index, set_name = self.item_sets[header]
+            if set_name in self.selected_sets:
+                self.selected_sets.discard(set_name)
+                checked = False
+            else:
+                self.selected_sets.add(set_name)
+                checked = True
+            self.tree.item(header, text=self._set_row_text(index, set_name, checked))
+        return "break"
+
     def organize_selected_sets(self):
         """Organize selected file sets."""
         output_dir = self.output_dir_var.get().strip()
-        
+
         if not output_dir:
             messagebox.showerror("Error", "Please select an output directory.")
             return
-        
+
         if not os.path.isdir(output_dir):
             messagebox.showerror("Error", f"Invalid output directory: {output_dir}")
             return
-        
+
         if not self.selected_sets:
-            messagebox.showwarning("No Selection", "Please select file sets to organize by clicking them and pressing Space.")
+            messagebox.showwarning("No Selection", "Please select file sets to organize by double-clicking them (or pressing Space).")
             return
-        
-        # Build the sets to organize
+
         sets_to_organize = {name: paths for name, paths in self.file_sets.items() if name in self.selected_sets}
-        
-        # Show confirmation
-        file_list = "\n".join(sorted(sets_to_organize.keys()))
+
+        names = sorted(sets_to_organize.keys())
+        shown = "\n".join(names[:20])
+        if len(names) > 20:
+            shown += f"\n... and {len(names) - 20} more"
         confirm = messagebox.askyesno(
             "Confirm Organization",
-            f"Create folders and copy {len(sets_to_organize)} file set(s)?\n\n{file_list}\n\nDestination: {output_dir}"
+            f"Create folders and copy {len(sets_to_organize)} file set(s)?\n\n{shown}\n\nDestination: {output_dir}"
         )
-        
         if not confirm:
             return
-        
-        # Organize
+
         self.organize_button.config(state=tk.DISABLED)
         self.progress_bar.start()
         self.update_status("Organizing file sets...")
-        
-        thread = threading.Thread(target=self._perform_organize, args=(sets_to_organize, output_dir))
-        thread.daemon = True
+
+        thread = threading.Thread(target=self._perform_organize, args=(sets_to_organize, output_dir), daemon=True)
         thread.start()
-    
+
     def _perform_organize(self, sets_to_organize, output_dir):
+        """Runs on a worker thread: no direct widget access here."""
         try:
             results = organize_file_sets(sets_to_organize, output_dir)
-            
-            # Count successes and failures
-            successes = sum(1 for success, _ in results.values() if success)
-            failures = sum(1 for success, _ in results.values() if not success)
-            
-            # Build message
-            message = f"Organization complete!\n\nSuccessful: {successes}\nFailed: {failures}"
-            
-            if failures > 0:
-                message += "\n\nFailed sets:\n"
-                for name, (success, msg) in results.items():
-                    if not success:
-                        message += f"- {name}: {msg}\n"
-            
-            messagebox.showinfo("Organization Complete", message)
-            self.update_status("Organization complete!")
-            self.selected_sets.clear()
-            
         except Exception as e:
-            messagebox.showerror("Error", f"An error occurred during organization: {str(e)}")
-            self.update_status(f"Error: {str(e)}")
-        
-        finally:
-            self.progress_bar.stop()
-            self.organize_button.config(state=tk.NORMAL)
+            self.ui.call(self._organize_finished, None, e)
+            return
+        self.ui.call(self._organize_finished, results, None)
+
+    def _organize_finished(self, results, error):
+        self.progress_bar.stop()
+        self.organize_button.config(state=tk.NORMAL)
+        if error is not None:
+            self.status_label.config(text=f"Error: {error}")
+            messagebox.showerror("Error", f"An error occurred during organization: {error}")
+            return
+
+        successes = sum(1 for success, _ in results.values() if success)
+        failures = len(results) - successes
+        message = f"Organization complete!\n\nSuccessful: {successes}\nFailed: {failures}"
+        notes = [f"- {name}: {msg}" for name, (success, msg) in results.items() if not success or "renamed" in msg]
+        if notes:
+            message += "\n\nDetails:\n" + "\n".join(notes[:20])
+        self.status_label.config(text="Organization complete!")
+        messagebox.showinfo("Organization Complete", message)
+
+        # Unselect everything that was organized.
+        self.selected_sets.clear()
+        for header, (index, set_name) in self.item_sets.items():
+            self.tree.item(header, text=self._set_row_text(index, set_name, False))
+
 
 def main():
     root = tk.Tk()
