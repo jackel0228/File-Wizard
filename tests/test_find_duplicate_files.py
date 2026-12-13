@@ -140,3 +140,36 @@ def test_unsafe_deletion_groups():
     assert unsafe_deletion_groups(groups, {"a", "b", "c"}) == ["g1"]
     assert unsafe_deletion_groups(groups, {"c", "d", "e"}) == ["g2"]
     assert unsafe_deletion_groups(groups, set()) == []
+
+
+def test_select_all_but_newest_keeps_most_recent(tmp_path):
+    from file_wizard.duplicate_finder.core import select_all_but_newest
+    a = write(tmp_path / "a.txt", b"x")
+    b = write(tmp_path / "b.txt", b"x")
+    c = write(tmp_path / "c.txt", b"x")
+    os.utime(a, (1_000, 1_000))
+    os.utime(b, (3_000, 3_000))
+    os.utime(c, (2_000, 2_000))
+    missing = str(tmp_path / "gone.txt")
+    assert select_all_but_newest({"g": [a, b, c, missing]}) == {a, c}
+
+
+def test_select_all_but_newest_tie_is_stable_and_single_files_untouched(tmp_path):
+    from file_wizard.duplicate_finder.core import select_all_but_newest
+    a = write(tmp_path / "a.txt", b"x")
+    b = write(tmp_path / "b.txt", b"x")
+    lone = write(tmp_path / "lone.txt", b"y")
+    for p in (a, b):
+        os.utime(p, (5_000, 5_000))
+    assert select_all_but_newest({"g1": [b, a], "g2": [lone]}) == {b}
+
+
+def test_move_to_recycle_bin_uses_send2trash(tmp_path, monkeypatch):
+    import sys
+    import types
+    from file_wizard.duplicate_finder.core import move_to_recycle_bin
+    calls = []
+    monkeypatch.setitem(sys.modules, "send2trash", types.SimpleNamespace(send2trash=calls.append))
+    f = write(tmp_path / "a.txt", b"x")
+    move_to_recycle_bin(f)
+    assert calls == [os.path.abspath(f)]

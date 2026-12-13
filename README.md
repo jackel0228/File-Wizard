@@ -2,7 +2,7 @@
 
 A Tkinter-based file management toolkit that includes:
 
-- **Duplicate Finder**: finds identical files in one folder (including subfolders), or files that exist in both of two folders, and lets you delete the extra copies. It always keeps at least one copy of each file.
+- **Duplicate Finder**: finds identical files in one folder (including subfolders), or files that exist in both of two folders, and lets you move the extra copies to the Recycle Bin (nothing is deleted permanently). "Select All But Newest" checks every copy except the most recently modified one in each group, and the app always refuses to remove every copy of a file.
 - **File Organizer**: finds files that share a name but have different extensions (for example `bracket.nc`, `bracket.min` and `bracket.sldprt`) and copies each set into its own folder. Files are copied, never moved, and a same-named file is never overwritten.
 
 In both result lists, double-click a row (or select it and press Space) to check it.

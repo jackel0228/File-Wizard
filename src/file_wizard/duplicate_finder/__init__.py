@@ -9,7 +9,9 @@ from .core import (
     count_files,
     find_duplicate_files,
     find_duplicates,
+    move_to_recycle_bin,
     scan_directory,
+    select_all_but_newest,
     unsafe_deletion_groups,
 )
 
@@ -18,6 +20,8 @@ __all__ = [
     "count_files",
     "find_duplicate_files",
     "find_duplicates",
+    "move_to_recycle_bin",
     "scan_directory",
+    "select_all_but_newest",
     "unsafe_deletion_groups",
 ]

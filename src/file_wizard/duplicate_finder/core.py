@@ -210,6 +210,39 @@ def unsafe_deletion_groups(groups, selected):
     return unsafe
 
 
+def select_all_but_newest(groups):
+    """Pick every file except the most recently modified one in each group.
+
+    ``groups`` maps a group id to its file paths. Returns the set of paths to
+    delete. Ties on modification time keep the file that sorts first, so the
+    choice is stable. Files that can't be read (deleted since the scan) are
+    never selected.
+    """
+    to_delete = set()
+    for paths in groups.values():
+        dated = []
+        for path in dict.fromkeys(paths):  # de-duplicate, keep order
+            try:
+                dated.append((os.path.getmtime(path), path))
+            except OSError:
+                continue
+        if len(dated) < 2:
+            continue
+        _, keep = min(dated, key=lambda item: (-item[0], item[1]))
+        to_delete.update(path for _, path in dated if path != keep)
+    return to_delete
+
+
+def move_to_recycle_bin(path):
+    """Send a file to the Recycle Bin (Trash on macOS/Linux) instead of deleting it.
+
+    Raises OSError if the file can't be moved. Never falls back to a
+    permanent delete.
+    """
+    from send2trash import send2trash  # imported here so the scan works without it
+    send2trash(os.path.abspath(path))
+
+
 # ---------------------------------------------------------------------------
 # Simple full-hash API, kept for the command-line mode and existing callers.
 # ---------------------------------------------------------------------------

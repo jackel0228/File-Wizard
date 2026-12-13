@@ -6,7 +6,12 @@ import os
 import time
 
 from ..common import UiDispatcher, format_size, parse_extensions
-from .core import find_duplicate_files, unsafe_deletion_groups
+from .core import (
+    find_duplicate_files,
+    move_to_recycle_bin,
+    select_all_but_newest,
+    unsafe_deletion_groups,
+)
 
 UNCHECKED = "\u2610"
 CHECKED = "\u2611"
@@ -59,7 +64,10 @@ class DuplicateFinderGUI:
         self.stop_button = ttk.Button(button_frame, text="Stop", command=self.stop_scan, state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=5)
         
-        self.delete_button = ttk.Button(button_frame, text="Delete Selected Files", command=self.delete_selected_files, state=tk.DISABLED)
+        self.keep_newest_button = ttk.Button(button_frame, text="Select All But Newest", command=self.select_all_but_newest, state=tk.DISABLED)
+        self.keep_newest_button.pack(side=tk.LEFT, padx=5)
+
+        self.delete_button = ttk.Button(button_frame, text="Move Selected to Recycle Bin", command=self.delete_selected_files, state=tk.DISABLED)
         self.delete_button.pack(side=tk.LEFT, padx=5)
         
         self.clear_button = ttk.Button(button_frame, text="Clear Results", command=self.clear_results)
@@ -161,7 +169,7 @@ class DuplicateFinderGUI:
         self.runtime_label.config(text="")
         self.scan_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
-        self.delete_button.config(state=tk.DISABLED)
+        self._set_result_buttons(tk.DISABLED)
 
     def stop_scan(self):
         """Stop the ongoing scan."""
@@ -193,7 +201,7 @@ class DuplicateFinderGUI:
 
         self.scan_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
-        self.delete_button.config(state=tk.DISABLED)
+        self._set_result_buttons(tk.DISABLED)
         self.progress_bar.config(mode='indeterminate')
         self.progress_bar.start()
         self._reset_tree()
@@ -265,7 +273,7 @@ class DuplicateFinderGUI:
         if not duplicates:
             self.tree.insert("", "end", text="No duplicates found.")
             self.status_label.config(text=f"Scan complete in {self._format_duration(elapsed)}. No duplicates found.")
-            self.delete_button.config(state=tk.DISABLED)
+            self._set_result_buttons(tk.DISABLED)
             return
 
         for i, (file_hash, locations) in enumerate(duplicates.items(), 1):
@@ -288,7 +296,7 @@ class DuplicateFinderGUI:
             text=f"Scan complete in {self._format_duration(elapsed)}! Found {len(duplicates)} duplicate group(s). "
                  "Double-click a file (or select it and press Space) to mark it for deletion."
         )
-        self.delete_button.config(state=tk.NORMAL)
+        self._set_result_buttons(tk.NORMAL)
 
     def _on_scan_progress(self, stage, processed, total):
         """Called on the worker thread (throttled by the core)."""
@@ -339,10 +347,25 @@ class DuplicateFinderGUI:
             self.tree.item(item, text=self._file_row_text(file_path, checked))
         return "break"
 
+    def _set_result_buttons(self, state):
+        self.delete_button.config(state=state)
+        self.keep_newest_button.config(state=state)
+
+    def select_all_but_newest(self):
+        """Check every file except the most recently modified copy in each group."""
+        to_delete = select_all_but_newest(self.groups)
+        self.selected_files = set(to_delete)
+        for item, file_path in self.item_paths.items():
+            self.tree.item(item, text=self._file_row_text(file_path, file_path in self.selected_files))
+        self.status_label.config(
+            text=f"Selected {len(to_delete)} older cop{'y' if len(to_delete) == 1 else 'ies'}; "
+                 "the newest file in each group is kept. Review, then click Move Selected to Recycle Bin."
+        )
+
     def delete_selected_files(self):
         """Delete selected files with confirmation."""
         if not self.selected_files:
-            messagebox.showwarning("No Selection", "Please select files to delete by double-clicking them (or pressing Space).")
+            messagebox.showwarning("No Selection", "Please select files by double-clicking them (or pressing Space), or click Select All But Newest.")
             return
 
         unsafe = unsafe_deletion_groups(self.groups, self.selected_files)
@@ -350,7 +373,7 @@ class DuplicateFinderGUI:
             names = "\n".join(self.tree.item(g, "text") for g in unsafe[:10])
             messagebox.showerror(
                 "Keep at least one copy",
-                "Every copy is selected in these group(s), so deleting would lose the file entirely:\n\n"
+                "Every copy is selected in these group(s), so you would lose the file entirely:\n\n"
                 f"{names}\n\nUnselect at least one file in each group.",
             )
             return
@@ -360,31 +383,49 @@ class DuplicateFinderGUI:
         if len(files) > 20:
             shown += f"\n... and {len(files) - 20} more"
         confirm = messagebox.askyesno(
-            "Confirm Deletion",
-            f"Are you sure you want to delete these {len(files)} file(s)?\n\n{shown}\n\nThis action cannot be undone."
+            "Confirm Move to Recycle Bin",
+            f"Move these {len(files)} file(s) to the Recycle Bin?\n\n{shown}\n\n"
+            "You can restore them from the Recycle Bin if needed."
         )
         if not confirm:
             return
 
+        self.scan_button.config(state=tk.DISABLED)
+        self._set_result_buttons(tk.DISABLED)
+        self.progress_bar.config(mode='determinate')
+        self.progress_var.set(0)
+        self.status_label.config(text=f"Moving {len(files)} file(s) to the Recycle Bin...")
+        threading.Thread(target=self._perform_delete, args=(files,), daemon=True).start()
+
+    def _perform_delete(self, files):
+        """Runs on a worker thread: no direct widget access here."""
         deleted = set()
         failed_files = []
-        for file_path in files:
-            try:
-                os.remove(file_path)
-                deleted.add(file_path)
-            except FileNotFoundError:
+        for i, file_path in enumerate(files, 1):
+            if not os.path.exists(file_path):
                 failed_files.append(f"{file_path} (not found)")
-            except OSError as e:
-                failed_files.append(f"{file_path} ({e})")
+            else:
+                try:
+                    move_to_recycle_bin(file_path)
+                    deleted.add(file_path)
+                except Exception as e:  # never fall back to a permanent delete
+                    failed_files.append(f"{file_path} ({e})")
+            self.ui.call(self.progress_var.set, i * 100.0 / len(files))
+        self.ui.call(self._delete_finished, deleted, failed_files)
 
+    def _delete_finished(self, deleted, failed_files):
+        self.progress_var.set(0)
+        self.scan_button.config(state=tk.NORMAL)
+        self._set_result_buttons(tk.NORMAL)
         self.selected_files.clear()
         self.refresh_tree_display(deleted)
+        self.status_label.config(text=f"Moved {len(deleted)} file(s) to the Recycle Bin.")
 
-        message = f"Deletion complete!\n\nSuccessfully deleted: {len(deleted)} file(s)"
+        message = f"Done!\n\nMoved to the Recycle Bin: {len(deleted)} file(s)"
         if failed_files:
-            message += f"\nFailed to delete: {len(failed_files)} file(s):\n"
+            message += f"\nCould not move: {len(failed_files)} file(s):\n"
             message += "\n".join(failed_files[:20])
-        messagebox.showinfo("Deletion Complete", message)
+        messagebox.showinfo("Move to Recycle Bin Complete", message)
 
     def refresh_tree_display(self, deleted=()):
         """Remove deleted files from the tree and uncheck everything else."""
@@ -406,7 +447,7 @@ class DuplicateFinderGUI:
                 self.tree.delete(group_id)
                 del self.groups[group_id]
         if not self.groups:
-            self.delete_button.config(state=tk.DISABLED)
+            self._set_result_buttons(tk.DISABLED)
 
 
 def main():

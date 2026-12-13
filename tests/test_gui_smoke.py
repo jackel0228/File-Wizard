@@ -2,6 +2,7 @@
 
 Skipped automatically where tkinter or a display isn't available.
 """
+import os
 import time
 
 import pytest
@@ -47,6 +48,13 @@ def test_duplicate_finder_deletes_checked_file_and_keeps_one_copy(root, tmp_path
     item_for = {path: item for item, path in app.item_paths.items()}
     assert set(item_for) == {str(keep), str(extra)}
 
+    recycled = []
+
+    def fake_recycle(path):
+        recycled.append(path)
+        os.remove(path)
+
+    monkeypatch.setattr(dgui, "move_to_recycle_bin", fake_recycle)
     errors, confirms, infos = [], [], []
     monkeypatch.setattr(dgui.messagebox, "showerror", lambda *a: errors.append(a))
     monkeypatch.setattr(dgui.messagebox, "askyesno", lambda *a: confirms.append(a) or True)
@@ -64,10 +72,12 @@ def test_duplicate_finder_deletes_checked_file_and_keeps_one_copy(root, tmp_path
     app.toggle_checkbox()
     assert app.selected_files == {str(extra)}
     app.delete_selected_files()
+    pump(root, lambda: infos)
 
+    assert recycled == [str(extra)]
     assert keep.exists()
     assert not extra.exists()
-    assert "Successfully deleted: 1" in infos[-1][1]
+    assert "Moved to the Recycle Bin: 1" in infos[-1][1]
     assert app.groups == {}  # group removed once only one copy is left
 
 
@@ -103,3 +113,34 @@ def test_file_organizer_default_filter_and_reselect(root, tmp_path, monkeypatch)
 
     assert sorted(p.name for p in (out / "bracket").iterdir()) == [
         "bracket.min", "bracket.nc", "bracket.ppf", "bracket.sldprt"]
+
+
+def test_select_all_but_newest_and_failed_recycle_keeps_files(root, tmp_path, monkeypatch):
+    from file_wizard.duplicate_finder import gui as dgui
+
+    old = tmp_path / "old.txt"
+    new = tmp_path / "new.txt"
+    old.write_text("same")
+    new.write_text("same")
+    os.utime(old, (1_000_000, 1_000_000))
+
+    app = dgui.DuplicateFinderGUI(tk.Frame(root))
+    app.dir1_var.set(str(tmp_path))
+    app.scan_for_duplicates()
+    pump(root, lambda: app.groups)
+
+    app.select_all_but_newest()
+    assert app.selected_files == {str(old)}
+
+    def failing_recycle(path):
+        raise OSError("recycle bin unavailable")
+
+    monkeypatch.setattr(dgui, "move_to_recycle_bin", failing_recycle)
+    monkeypatch.setattr(dgui.messagebox, "askyesno", lambda *a: True)
+    infos = []
+    monkeypatch.setattr(dgui.messagebox, "showinfo", lambda *a: infos.append(a))
+    app.delete_selected_files()
+    pump(root, lambda: infos)
+
+    assert old.exists() and new.exists()  # no permanent-delete fallback
+    assert "Could not move: 1" in infos[-1][1]
